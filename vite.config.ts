@@ -1,15 +1,14 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-// COOP/COEP enable cross-origin isolation for the threaded FFmpeg WASM core.
-// All assets are same-origin so require-corp does not block anything.
-const isolationHeaders = {
-  'Cross-Origin-Opener-Policy': 'same-origin',
-  'Cross-Origin-Embedder-Policy': 'require-corp',
-};
-
+// The FFmpeg engine runs single-threaded, so no COOP/COEP (and no
+// SharedArrayBuffer) is needed — which also keeps the page embeddable.
 export default defineConfig({
   plugins: [react()],
-  server: { host: '0.0.0.0', allowedHosts: true, headers: isolationHeaders },
-  preview: { host: '0.0.0.0', allowedHosts: true, headers: isolationHeaders },
+  server: { host: '0.0.0.0', allowedHosts: true },
+  preview: { host: '0.0.0.0', allowedHosts: true },
+  build: {
+    target: 'es2020',
+    chunkSizeWarningLimit: 800,
+  },
 });
