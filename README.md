@@ -32,8 +32,20 @@ Long or heavy clips could make the tab reload or die mid-stretch. The causes and
 | The engine (and its heap) stayed alive between jobs | `terminate()` runs after every job — memory returns to the browser instead of accumulating |
 | x264 kept lookahead/B-frame buffers alive | `-x264-params bframes=0:ref=2:rc-lookahead=0:sync-lookahead=0` |
 | A memory abort killed the job with no way forward | One automatic retry at 720×1280, plus human-readable OOM messages |
+| Full-page `filter: blur()` aurora layers, `backdrop-filter` panels and a `mix-blend-mode` overlay sat on top of the WASM heap — enough GPU memory on iOS/Android to trigger the browser's "reloaded because it used significant memory" kill | Background is a plain pre-blurred radial gradient (no filter), panels use a solid translucent fill, the scan overlay is plain alpha, and phones keep the background static |
+| The live preview `<video>` kept decoding/looping during a transcode | It is paused for the duration of a job |
+| FFmpeg emitted a progress event per frame and a log line per stderr write, each re-rendering React and hitting the console | Progress only fires when the rounded percent changes; logs are buffered and stay out of the console in production |
 
-The page also warns before unloading while a job runs, has a React error boundary instead of a blank page, and shows a "still going" hint on long clips.
+The page also warns before unloading while a job runs, has a React error boundary instead of a blank page, and shows a "still going" hint on long clips. If the browser does kill the tab mid-job, the next page load explains what happened (a `sessionStorage` marker survives the reload).
+
+### Mobile / iOS layout
+
+Scrolling and safe areas are handled explicitly, because iOS Safari punishes the usual shortcuts:
+
+- `overflow-x: clip` on `<html>`/`<body>` instead of `hidden` — `hidden` turns the body into a scroll container and is a long-standing cause of pages that refuse to scroll, which reads as content "going behind the screen".
+- `.app` uses `min-height: 100dvh` and clips only horizontally, so the sticky header keeps working and nothing gets cut off.
+- `<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">` plus `env(safe-area-inset-*)` padding on the header, container and footer keeps content clear of the notch, home indicator and collapsed toolbars.
+- Decorative fixed layers are `pointer-events: none`.
 
 ## Run locally
 

@@ -8,6 +8,15 @@ import {
 } from './stretch';
 
 const REPO_URL = 'https://github.com/praalzzzz/StretchStudio';
+const INFLIGHT_KEY = 'stretchstudio:inflight';
+
+function clearInflight() {
+  try {
+    sessionStorage.removeItem(INFLIGHT_KEY);
+  } catch {
+    /* private mode */
+  }
+}
 
 interface SourceInfo {
   url: string;
@@ -143,6 +152,7 @@ export default function App() {
   const cancelledRef = useRef(false);
   const sourceRef = useRef<SourceInfo | null>(null);
   const resultRef = useRef<ResultInfo | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => { sourceRef.current = source; }, [source]);
   useEffect(() => { resultRef.current = result; }, [result]);
@@ -150,6 +160,23 @@ export default function App() {
   useEffect(() => () => {
     if (sourceRef.current) URL.revokeObjectURL(sourceRef.current.url);
     if (resultRef.current) URL.revokeObjectURL(resultRef.current.url);
+  }, []);
+
+  // If a phone browser killed and reloaded the tab mid-job, say so plainly.
+  useEffect(() => {
+    const raw = sessionStorage.getItem(INFLIGHT_KEY);
+    if (!raw) return;
+    sessionStorage.removeItem(INFLIGHT_KEY);
+    try {
+      const { name, at } = JSON.parse(raw) as { name?: string; at?: number };
+      if (typeof at === 'number' && Date.now() - at < 15 * 60 * 1000) {
+        setNotice(
+          `Your last run${name ? ` on “${name}”` : ''} was cut off — the browser ran out of memory and reloaded the page. Try the 720×1280 size, or a shorter clip.`,
+        );
+      }
+    } catch {
+      /* ignore malformed marker */
+    }
   }, []);
 
   // Elapsed-seconds ticker while a job runs.
@@ -231,6 +258,11 @@ export default function App() {
     const controller = new AbortController();
     abortRef.current = controller;
     cancelledRef.current = false;
+    try {
+      sessionStorage.setItem(INFLIGHT_KEY, JSON.stringify({ name: file.name, at: Date.now() }));
+    } catch {
+      /* private mode */
+    }
 
     try {
       const out = await stretchVideo(file, { keepAudio, height: quality }, setProgress, controller.signal);
@@ -239,11 +271,13 @@ export default function App() {
       const info = { url, filename: out.filename, size: out.blob.size, width: out.width, height: out.height };
       resultRef.current = info;
       setResult(info);
+      clearInflight();
       setJustFinished(true);
       window.setTimeout(() => setJustFinished(false), 1200);
     } catch (err) {
       if (cancelledRef.current) return;
       console.error(err);
+      clearInflight();
       setError(err instanceof Error ? err.message : 'Something went wrong while stretching this video.');
     } finally {
       abortRef.current = null;
@@ -255,10 +289,20 @@ export default function App() {
     cancelledRef.current = true;
     abortRef.current?.abort();
     cancelStretch();
+    clearInflight();
     setBusy(false);
     setProgress(null);
     setNotice('Cancelled. Your video is untouched — hit stretch to run it again.');
   }, []);
+
+  // A looping preview video keeps decoding frames while FFmpeg already owns
+  // the CPU and memory — pause it for the duration of a job.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (busy) video.pause();
+    else if (source && !result) void video.play().catch(() => undefined);
+  }, [busy, source, result]);
 
   useEffect(() => {
     if (!busy) return;
@@ -445,7 +489,7 @@ export default function App() {
                   <div className="segmented" role="group" aria-label="Output resolution">
                     <span className={`segmented-thumb ${quality === 1080 ? 'at-0' : 'at-1'}`} aria-hidden="true" />
                     <button type="button" className={quality === 1080 ? 'is-active' : ''} onClick={() => setQuality(1080)} disabled={busy}>1080×1920</button>
-                    <button type="button" className={quality === 720 ? 'is-active' : ''} onClick={() => setQuality(720)} disabled={busy}>720×1280 · lighter</button>
+                    <button type="button" className={quality === 720 ? 'is-active' : ''} onClick={() => setQuality(720)} disabled={busy} title="Faster and lighter on memory">720×1280</button>
                   </div>
                 </div>
 
@@ -547,11 +591,13 @@ export default function App() {
                 ) : source ? (
                   <video
                     key={source.url}
+                    ref={videoRef}
                     src={source.url}
                     autoPlay
                     muted
                     loop
                     playsInline
+                    preload="metadata"
                     className="preview-video"
                     style={{ objectFit: compareOriginal ? 'contain' : 'fill' }}
                   />
