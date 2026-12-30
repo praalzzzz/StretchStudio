@@ -141,18 +141,32 @@ async function loadCoreBlobs(onProgress: (p: ProgressUpdate) => void) {
 
 function createFFmpeg(onProgress: (p: ProgressUpdate) => void, logSink: string[]): FFmpeg {
   const ffmpeg = new FFmpeg();
+  const dev = Boolean(import.meta.env.DEV);
+  let lastPercent = -1;
+
+  // FFmpeg is chatty: this fires for every stderr line. Keep a short ring
+  // buffer for error reporting, but stay off the console in production —
+  // on phones that allocation churn is real work during a transcode.
   ffmpeg.on('log', ({ message }) => {
     const line = message.trim();
     if (!line) return;
     logSink.push(line);
-    if (logSink.length > 120) logSink.shift();
-    console.debug('[ffmpeg]', line);
+    if (logSink.length > 40) logSink.shift();
+    if (dev) console.debug('[ffmpeg]', line);
   });
+
+  // The core emits progress far more often than 1%. Re-rendering the whole UI
+  // for every event is wasted main-thread time on mobile, so only report
+  // (rounded) changes.
   ffmpeg.on('progress', ({ progress }) => {
     if (!Number.isFinite(progress)) return;
     const clamped = Math.min(1, Math.max(0, progress));
-    onProgress({ stage: 'stretching', percent: 22 + Math.round(clamped * 70) });
+    const percent = 22 + Math.round(clamped * 70);
+    if (percent === lastPercent) return;
+    lastPercent = percent;
+    onProgress({ stage: 'stretching', percent });
   });
+
   return ffmpeg;
 }
 
@@ -299,7 +313,7 @@ function buildArgs(inputPath: string, size: StretchSize, keepAudio: boolean): st
     // keep the encoder's frame buffers small; these are the heaviest allocation
     '-x264-params', 'bframes=0:ref=2:rc-lookahead=0:sync-lookahead=0',
     ...(keepAudio ? ['-c:a', 'aac', '-b:a', '160k', '-ac', '2'] : []),
-    '-max_muxing_queue_size', '1024',
+    '-max_muxing_queue_size', '128',
     '-movflags', '+faststart',
     OUTPUT_FILE,
   ];
