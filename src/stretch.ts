@@ -22,6 +22,8 @@ export interface StretchOptions {
   keepAudio: boolean;
   /** Output height: 1920 (1080x1920) or 1280 (720x1280). Always 9:16. */
   height?: TargetHeight;
+  /** Source duration in seconds, used to slice long clips. */
+  durationSeconds?: number;
 }
 
 export interface StretchSize {
@@ -52,6 +54,9 @@ function coreUrl(): string {
 
 let ffmpegInstance: FFmpeg | null = null;
 let coreCache: { coreURL: string; wasmURL: string } | null = null;
+
+/** Set per job so engine progress events can be mapped onto the current slice. */
+let chunkProgress: ((fraction: number) => void) | null = null;
 
 /**
  * Hosts with a 25 MiB per-file cap (Cloudflare Pages) cannot ship the 32 MB
@@ -139,10 +144,9 @@ async function loadCoreBlobs(onProgress: (p: ProgressUpdate) => void) {
   return coreCache;
 }
 
-function createFFmpeg(onProgress: (p: ProgressUpdate) => void, logSink: string[]): FFmpeg {
+function createFFmpeg(logSink: string[]): FFmpeg {
   const ffmpeg = new FFmpeg();
   const dev = Boolean(import.meta.env.DEV);
-  let lastPercent = -1;
 
   // FFmpeg is chatty: this fires for every stderr line. Keep a short ring
   // buffer for error reporting, but stay off the console in production —
@@ -155,16 +159,11 @@ function createFFmpeg(onProgress: (p: ProgressUpdate) => void, logSink: string[]
     if (dev) console.debug('[ffmpeg]', line);
   });
 
-  // The core emits progress far more often than 1%. Re-rendering the whole UI
-  // for every event is wasted main-thread time on mobile, so only report
-  // (rounded) changes.
+  // The core emits progress far more often than 1% and each job is sliced into
+  // several encodes, so the fraction is forwarded to the current slice mapper.
   ffmpeg.on('progress', ({ progress }) => {
-    if (!Number.isFinite(progress)) return;
-    const clamped = Math.min(1, Math.max(0, progress));
-    const percent = 22 + Math.round(clamped * 70);
-    if (percent === lastPercent) return;
-    lastPercent = percent;
-    onProgress({ stage: 'stretching', percent });
+    if (!Number.isFinite(progress) || !chunkProgress) return;
+    chunkProgress(Math.min(1, Math.max(0, progress)));
   });
 
   return ffmpeg;
@@ -188,7 +187,7 @@ async function getFFmpeg(
 
   onProgress({ stage: 'loading', percent: 16, detail: 'Starting video engine' });
 
-  const ffmpeg = createFFmpeg(onProgress, logSink);
+  const ffmpeg = createFFmpeg(logSink);
   await ffmpeg.load({ coreURL, wasmURL }, signal ? { signal } : undefined);
 
   if (signal?.aborted) {
@@ -276,7 +275,9 @@ async function readOutput(ffmpeg: FFmpeg, path: string): Promise<Blob> {
     for (;;) {
       const chunk = await ffmpeg.read(fd, CHUNK, position);
       if (!chunk || chunk.length === 0) break;
-      parts.push(chunk as unknown as BlobPart);
+      // Wrap each slice in a Blob immediately: the browser can then spill it to
+      // disk and the raw typed array (and its 8 MB) becomes collectable.
+      parts.push(new Blob([chunk as unknown as BlobPart]));
       position += chunk.length;
     }
   } finally {
@@ -294,12 +295,43 @@ interface AttemptContext {
   file: File;
   keepAudio: boolean;
   size: StretchSize;
+  duration: number;
   onProgress: (p: ProgressUpdate) => void;
   signal?: AbortSignal;
 }
 
-function buildArgs(inputPath: string, size: StretchSize, keepAudio: boolean): string[] {
+/**
+ * Long clips are encoded in slices. A three minute song produces well over a
+ * hundred megabytes of MP4, and a phone cannot hold that inside the WebAssembly
+ * heap while the encoder is also running — that is what got the tab killed.
+ * Fifteen second slices keep the heap flat.
+ */
+const SEGMENT_SECONDS = 15;
+const CONCAT_DIR = '/parts';
+
+const BITRATE_CAP: Record<number, { maxrate: string; bufsize: string }> = {
+  1920: { maxrate: '6M', bufsize: '12M' },
+  1280: { maxrate: '2.5M', bufsize: '5M' },
+};
+
+function encodeArgs(
+  inputPath: string,
+  output: string,
+  size: StretchSize,
+  keepAudio: boolean,
+  range?: { start: number; length: number },
+  faststart = true,
+): string[] {
+  const cap = BITRATE_CAP[size.height] ?? BITRATE_CAP[1280];
   return [
+    // -ss before -i seeks by keyframe, then decodes up to the exact frame.
+    ...(range
+      ? [
+          '-ss', range.start.toFixed(3),
+          // the final slice has no -t: it simply runs to the end of the file
+          ...(Number.isFinite(range.length) ? ['-t', range.length.toFixed(3)] : []),
+        ]
+      : []),
     '-i', inputPath,
     // first real video stream, ignoring cover art
     '-map', '0:V:0',
@@ -309,45 +341,138 @@ function buildArgs(inputPath: string, size: StretchSize, keepAudio: boolean): st
     '-c:v', 'libx264',
     '-preset', 'ultrafast',
     '-crf', '21',
+    // a hard ceiling keeps the file (and therefore the WASM heap) bounded
+    '-maxrate', cap.maxrate,
+    '-bufsize', cap.bufsize,
     '-pix_fmt', 'yuv420p',
     // keep the encoder's frame buffers small; these are the heaviest allocation
     '-x264-params', 'bframes=0:ref=2:rc-lookahead=0:sync-lookahead=0',
     ...(keepAudio ? ['-c:a', 'aac', '-b:a', '160k', '-ac', '2'] : []),
     '-max_muxing_queue_size', '128',
-    '-movflags', '+faststart',
-    OUTPUT_FILE,
+    ...(faststart ? ['-movflags', '+faststart'] : []),
+    output,
   ];
 }
 
-async function transcode(
+function partName(index: number): string {
+  return `part${String(index).padStart(3, '0')}.mp4`;
+}
+
+async function execChecked(
   ffmpeg: FFmpeg,
-  inputPath: string,
-  size: StretchSize,
-  keepAudio: boolean,
-  onProgress: (p: ProgressUpdate) => void,
+  args: string[],
   signal: AbortSignal | undefined,
   log: string[],
 ) {
-  const code = await ffmpeg.exec(
-    buildArgs(inputPath, size, keepAudio),
-    -1,
-    signal ? { signal } : undefined,
-  );
+  const code = await ffmpeg.exec(args, -1, signal ? { signal } : undefined);
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   if (code !== 0) {
     const detail = log.slice(-6).join(' · ');
     throw new Error(detail || 'FFmpeg could not process this video.');
   }
+}
 
-  onProgress({ stage: 'packaging', percent: 94, detail: 'Packing your MP4' });
-  const blob = await readOutput(ffmpeg, OUTPUT_FILE);
-  await ffmpeg.deleteFile(OUTPUT_FILE).catch(() => undefined);
-  if (!blob.size) throw new Error('The export came back empty. Try another file.');
-  return blob;
+function concatArgs(listPath: string, keepAudio: boolean): string[] {
+  return [
+    '-f', 'concat',
+    '-safe', '0',
+    '-i', listPath,
+    '-map', '0:V:0',
+    ...(keepAudio ? ['-map', '0:a?', '-c:a', 'aac', '-b:a', '160k'] : ['-an']),
+    '-c:v', 'copy',
+    '-movflags', '+faststart',
+    '-max_muxing_queue_size', '128',
+    OUTPUT_FILE,
+  ];
+}
+
+/**
+ * Joins the slices with `-c copy`.
+ *
+ * The slices are mounted read-only through WORKERFS so the concatenation reads
+ * them straight out of the blob store instead of pulling another full copy of
+ * the export into the WebAssembly heap. If mounting is not available, the
+ * slices are copied into MEMFS and the job still finishes.
+ */
+async function concatParts(
+  ffmpeg: FFmpeg,
+  parts: Blob[],
+  keepAudio: boolean,
+  onProgress: (p: ProgressUpdate) => void,
+  signal: AbortSignal | undefined,
+  log: string[],
+): Promise<Blob> {
+  onProgress({ stage: 'packaging', percent: 93, detail: 'Joining the pieces' });
+
+  const files = parts.map((blob, index) => new File([blob], partName(index), { type: 'video/mp4' }));
+
+  try {
+    await ffmpeg.createDir(CONCAT_DIR).catch(() => undefined);
+    const mounted = await ffmpeg.mount(
+      'WORKERFS' as Parameters<FFmpeg['mount']>[0],
+      { files } as unknown as Parameters<FFmpeg['mount']>[1],
+      CONCAT_DIR,
+    );
+    if (mounted) {
+      try {
+        await ffmpeg.writeFile(
+          'parts.txt',
+          `${files.map((file) => `file '${CONCAT_DIR}/${file.name}'`).join('\n')}\n`,
+        );
+        await execChecked(ffmpeg, concatArgs('parts.txt', keepAudio), signal, log);
+        const blob = await readOutput(ffmpeg, OUTPUT_FILE);
+        if (blob.size) return blob;
+      } finally {
+        await ffmpeg.unmount(CONCAT_DIR).catch(() => undefined);
+        await ffmpeg.deleteFile('parts.txt').catch(() => undefined);
+        await ffmpeg.deleteFile(OUTPUT_FILE).catch(() => undefined);
+      }
+    }
+  } catch (err) {
+    console.warn('[stretchstudio] Mounted join failed, copying the slices in instead:', err);
+  }
+
+  const copied: string[] = [];
+  try {
+    for (let index = 0; index < parts.length; index += 1) {
+      const name = partName(index);
+      await ffmpeg.writeFile(name, new Uint8Array(await parts[index].arrayBuffer()), { transfer: true });
+      copied.push(name);
+    }
+    await ffmpeg.writeFile('parts.txt', `${copied.map((name) => `file '${name}'`).join('\n')}\n`);
+    await execChecked(ffmpeg, concatArgs('parts.txt', keepAudio), signal, log);
+    const blob = await readOutput(ffmpeg, OUTPUT_FILE);
+    if (!blob.size) throw new Error('The joined export came back empty.');
+    return blob;
+  } finally {
+    for (const path of [...copied, 'parts.txt', OUTPUT_FILE]) {
+      await ffmpeg.deleteFile(path).catch(() => undefined);
+    }
+  }
+}
+
+/** Reads the real duration from the file itself, for containers the <video> tag cannot parse. */
+async function probeDuration(ffmpeg: FFmpeg, path: string): Promise<number> {
+  try {
+    await ffmpeg.ffprobe([
+      '-v', 'error',
+      '-show_entries', 'format=duration',
+      '-of', 'default=noprint_wrappers=1:nokey=1',
+      path,
+      '-o', 'duration.txt',
+    ]);
+    const raw = await ffmpeg.readFile('duration.txt', 'utf8');
+    await ffmpeg.deleteFile('duration.txt').catch(() => undefined);
+    const value = Number.parseFloat(typeof raw === 'string' ? raw : new TextDecoder().decode(raw));
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch (err) {
+    console.warn('[stretchstudio] Could not probe the duration:', err);
+    return 0;
+  }
 }
 
 async function runAttempt(ctx: AttemptContext) {
-  const { file, keepAudio, size, onProgress, signal } = ctx;
+  const { file, keepAudio, size, duration, onProgress, signal } = ctx;
   const log: string[] = [];
   const ffmpeg = await getFFmpeg(onProgress, log, signal);
 
@@ -355,12 +480,70 @@ async function runAttempt(ctx: AttemptContext) {
   let input = await attachInput(ffmpeg, file);
 
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-  onProgress({ stage: 'stretching', percent: 22, detail: 'Stretching upwards to 9:16' });
+
+  let total = duration;
+  if (!(total > 0)) {
+    onProgress({ stage: 'reading', percent: 19, detail: 'Reading the clip length' });
+    total = await probeDuration(ffmpeg, input.path);
+  }
+
+  const sliceCount = total > SEGMENT_SECONDS * 1.5
+    ? Math.min(240, Math.ceil(total / SEGMENT_SECONDS))
+    : 1;
+  const emit = (percent: number, detail?: string) => {
+    onProgress({ stage: 'stretching', percent, detail });
+  };
 
   try {
     let blob: Blob;
+
+    const encodeAll = async () => {
+      if (sliceCount === 1) {
+        chunkProgress = (fraction) => emit(22 + Math.round(fraction * 70));
+        emit(22, 'Stretching upwards to 9:16');
+        await execChecked(ffmpeg, encodeArgs(input.path, OUTPUT_FILE, size, keepAudio), signal, log);
+        const single = await readOutput(ffmpeg, OUTPUT_FILE);
+        await ffmpeg.deleteFile(OUTPUT_FILE).catch(() => undefined);
+        return single;
+      }
+
+      const parts: Blob[] = [];
+      for (let index = 0; index < sliceCount; index += 1) {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const start = index * SEGMENT_SECONDS;
+        const isLast = index === sliceCount - 1;
+        const length = isLast
+          ? Number.POSITIVE_INFINITY
+          : Math.min(SEGMENT_SECONDS, Math.max(0.4, total - start));
+        const name = partName(index);
+
+        chunkProgress = (fraction) =>
+          emit(22 + Math.round(((index + fraction) / sliceCount) * 66));
+        emit(
+          22 + Math.round((index / sliceCount) * 66),
+          `Stretching piece ${index + 1} of ${sliceCount}`,
+        );
+
+        await execChecked(
+          ffmpeg,
+          encodeArgs(input.path, name, size, keepAudio, { start, length }, false),
+          signal,
+          log,
+        );
+        const part = await readOutput(ffmpeg, name);
+        await ffmpeg.deleteFile(name).catch(() => undefined);
+        // A slice past the real end of the file comes back empty; skip it.
+        if (part.size) parts.push(part);
+      }
+
+      if (!parts.length) throw new Error('The export came back empty. Try another file.');
+      if (parts.length === 1) return parts[0];
+
+      return concatParts(ffmpeg, parts, keepAudio, onProgress, signal, log);
+    };
+
     try {
-      blob = await transcode(ffmpeg, input.path, size, keepAudio, onProgress, signal, log);
+      blob = await encodeAll();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const inputUnreadable = input.mounted && /no such file|error opening input|could not open/i.test(message);
@@ -369,8 +552,12 @@ async function runAttempt(ctx: AttemptContext) {
       await input.cleanup().catch(() => undefined);
       input = await attachInput(ffmpeg, file, true);
       log.length = 0;
-      blob = await transcode(ffmpeg, input.path, size, keepAudio, onProgress, signal, log);
+      blob = await encodeAll();
     }
+
+    chunkProgress = null;
+    onProgress({ stage: 'packaging', percent: 96, detail: 'Packing your MP4' });
+    if (!blob.size) throw new Error('The export came back empty. Try another file.');
 
     onProgress({ stage: 'done', percent: 100 });
     return { blob, width: size.width, height: size.height };
@@ -378,6 +565,7 @@ async function runAttempt(ctx: AttemptContext) {
     (err as Error & { ffmpegLog?: string[] }).ffmpegLog = log;
     throw err;
   } finally {
+    chunkProgress = null;
     await input.cleanup().catch(() => undefined);
   }
 }
@@ -403,7 +591,14 @@ export async function stretchVideo(
   for (let i = 0; i < ladder.length; i += 1) {
     const size = SIZES[ladder[i]];
     try {
-      const out = await runAttempt({ file, keepAudio: options.keepAudio, size, onProgress, signal });
+      const out = await runAttempt({
+        file,
+        keepAudio: options.keepAudio,
+        size,
+        duration: options.durationSeconds ?? 0,
+        onProgress,
+        signal,
+      });
       return { ...out, filename: outputName(file.name) };
     } catch (err) {
       if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) throw err;
