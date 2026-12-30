@@ -120,7 +120,14 @@ export default function App() {
   const [file, setFile] = useState<File | null>(null);
   const [source, setSource] = useState<SourceInfo | null>(null);
   const [keepAudio, setKeepAudio] = useState(true);
-  const [quality, setQuality] = useState<TargetHeight>(1080);
+  // Phones and low-memory devices start on the lighter export so the tab is
+  // far less likely to run out of memory mid-stretch.
+  const [quality, setQuality] = useState<TargetHeight>(() => {
+    if (typeof window === 'undefined') return 1080;
+    const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+    const lowRam = ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 4;
+    return coarse || lowRam ? 720 : 1080;
+  });
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<ProgressUpdate | null>(null);
   const [result, setResult] = useState<ResultInfo | null>(null);
