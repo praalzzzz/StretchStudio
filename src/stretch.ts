@@ -18,32 +18,19 @@ export const OUTPUT_WIDTH = 1080;
 export const OUTPUT_HEIGHT = 1920;
 
 let ffmpegInstance: FFmpeg | null = null;
+const coreBlobCache: Partial<Record<'st' | 'mt', { coreURL: string; wasmURL: string }>> = {};
 
 function coreUrl(path: string): string {
   return new URL(`${import.meta.env.BASE_URL}${path}`, window.location.href).href;
 }
 
-/**
- * Loads the FFmpeg WASM core once and reuses it across jobs.
- * Uses the multithreaded core when cross-origin isolation is available
- * (vercel.json / vite.config.ts set COOP + COEP), otherwise the single-thread core.
- */
-async function getFFmpeg(
+async function fetchCoreBlobs(
+  variant: 'st' | 'mt',
   onProgress: (p: ProgressUpdate) => void,
-  signal?: AbortSignal,
-): Promise<FFmpeg> {
-  if (ffmpegInstance?.loaded) return ffmpegInstance;
+): Promise<{ coreURL: string; wasmURL: string }> {
+  if (coreBlobCache[variant]) return coreBlobCache[variant]!;
 
-  const threaded = crossOriginIsolated && (navigator.hardwareConcurrency ?? 2) > 1;
-  const dir = threaded ? 'ffmpeg/mt' : 'ffmpeg/st';
-  const base = coreUrl(`${dir}/ffmpeg-core`);
-
-  onProgress({
-    stage: 'loading',
-    percent: 2,
-    detail: threaded ? 'Loading video engine (multi-threaded)' : 'Loading video engine',
-  });
-
+  const base = coreUrl(`ffmpeg/${variant}/ffmpeg-core`);
   const coreURL = await toBlobURL(`${base}.js`, 'text/javascript', true, (e) => {
     if (e.total > 0) {
       onProgress({ stage: 'loading', percent: 2 + Math.round((e.received / e.total) * 3) });
@@ -58,14 +45,13 @@ async function getFFmpeg(
       });
     }
   });
+  coreBlobCache[variant] = { coreURL, wasmURL };
+  return coreBlobCache[variant]!;
+}
 
-  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-
-  onProgress({ stage: 'loading', percent: 15, detail: 'Starting video engine' });
-
+function createFFmpegInstance(onProgress: (p: ProgressUpdate) => void): FFmpeg {
   const ffmpeg = new FFmpeg();
   ffmpeg.on('log', ({ message }) => {
-    // Kept for diagnostics in the browser console.
     if (message.trim()) console.debug('[ffmpeg]', message.trim());
   });
   ffmpeg.on('progress', ({ progress }) => {
@@ -74,23 +60,71 @@ async function getFFmpeg(
       onProgress({ stage: 'stretching', percent: pct });
     }
   });
+  return ffmpeg;
+}
 
-  await ffmpeg.load(
-    {
-      coreURL,
-      wasmURL,
-      ...(threaded ? { threads: Math.min(navigator.hardwareConcurrency, 4) } : {}),
-    },
-    signal ? { signal } : undefined,
-  );
+/**
+ * Loads the FFmpeg WASM core once and reuses it across jobs.
+ *
+ * The threaded core is faster but reserves 1 GB of shared memory up front,
+ * so it is only attempted on desktop-class, cross-origin-isolated browsers.
+ * Any failure falls back to the memory-friendly single-thread core.
+ */
+async function getFFmpeg(
+  onProgress: (p: ProgressUpdate) => void,
+  signal?: AbortSignal,
+): Promise<FFmpeg> {
+  if (ffmpegInstance?.loaded) return ffmpegInstance;
 
-  if (signal?.aborted) {
-    ffmpeg.terminate();
-    throw new DOMException('Aborted', 'AbortError');
+  const canUseThreads =
+    crossOriginIsolated &&
+    (navigator.hardwareConcurrency ?? 2) > 2 &&
+    ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 4) >= 8 &&
+    !window.matchMedia('(pointer: coarse)').matches;
+
+  const variants: Array<'mt' | 'st'> = canUseThreads ? ['mt', 'st'] : ['st'];
+  let lastError: unknown;
+
+  for (const variant of variants) {
+    onProgress({
+      stage: 'loading',
+      percent: 2,
+      detail: variant === 'mt' ? 'Loading video engine (multi-threaded)' : 'Loading video engine',
+    });
+
+    const { coreURL, wasmURL } = await fetchCoreBlobs(variant, onProgress);
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    onProgress({ stage: 'loading', percent: 15, detail: 'Starting video engine' });
+
+    const ffmpeg = createFFmpegInstance(onProgress);
+    try {
+      await ffmpeg.load(
+        {
+          coreURL,
+          wasmURL,
+          ...(variant === 'mt' ? { threads: Math.min(navigator.hardwareConcurrency, 4) } : {}),
+        },
+        signal ? { signal } : undefined,
+      );
+      if (signal?.aborted) {
+        ffmpeg.terminate();
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      ffmpegInstance = ffmpeg;
+      return ffmpeg;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      lastError = err;
+      ffmpeg.terminate();
+      console.warn('[stretchstudio] Could not start threaded engine, falling back:', err);
+    }
   }
 
-  ffmpegInstance = ffmpeg;
-  return ffmpeg;
+  throw new Error(
+    lastError instanceof Error
+      ? `Could not start the browser video engine: ${lastError.message}`
+      : 'Could not start the browser video engine.',
+  );
 }
 
 function safeExtension(filename: string): string {
@@ -163,8 +197,4 @@ export async function stretchVideo(
 export function cancelStretch(): void {
   ffmpegInstance?.terminate();
   ffmpegInstance = null;
-}
-
-export function isCrossOriginIsolated(): boolean {
-  return crossOriginIsolated;
 }

@@ -16,8 +16,8 @@ StretchTok isn't a crop, a rotate, or blurred letterboxing. The entire source fr
 
 Everything runs locally in the browser with [FFmpeg WebAssembly](https://ffmpegwasm.github.io/). Your file never leaves your device, so there's no server storage, queue, account, watermark, or file-size cap imposed by the app (only your device's RAM).
 
-- Multi-threaded WASM core when cross-origin isolated (COOP/COEP headers in `vercel.json` and `vite.config.ts`).
-- Single-threaded core as a fallback in non-isolated environments.
+- Multi-threaded WASM core on desktop-class cross-origin isolated browsers (COOP/COEP headers in `vercel.json` and `vite.config.ts`).
+- Memory-friendly single-thread core on mobile and as an automatic fallback.
 - Cores are copied from npm packages into `public/ffmpeg/` at install/build time and self-hosted — no third-party CDN required.
 
 ## Run locally

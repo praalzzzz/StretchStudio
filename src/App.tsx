@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   cancelStretch,
-  isCrossOriginIsolated,
   OUTPUT_HEIGHT,
   OUTPUT_WIDTH,
   stretchVideo,
@@ -439,7 +438,7 @@ export default function App() {
 
         <footer className="footer">
           <span>STRETCHSTUDIO</span>
-          <span>Powered by FFmpeg WebAssembly · {isCrossOriginIsolated() ? 'multi-threaded engine' : 'in-browser engine'} · private by design</span>
+          <span>Powered by FFmpeg WebAssembly · private by design</span>
         </footer>
       </main>
     </div>
