@@ -498,13 +498,26 @@ h1 {
   grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
   gap: clamp(14px, 2vw, 22px);
   align-items: start;
+  width: 100%;
+  min-width: 0;
 }
+
+.studio > *,
+.panel,
+.preview-stage,
+.preview-footer,
+.preview-panel,
+.file-area,
+.controls { min-width: 0; max-width: 100%; }
+
+img, video { max-width: 100%; }
 
 .panel {
   position: relative;
   display: flex;
   flex-direction: column;
   gap: 16px;
+  overflow-x: clip;
   padding: clamp(16px, 2.2vw, 24px);
   border-radius: var(--radius);
   border: 1px solid var(--line-soft);
@@ -1299,11 +1312,14 @@ h1 {
 /* ---------- responsive ---------- */
 
 @media (max-width: 980px) {
-  .hero { grid-template-columns: 1fr; }
-  .demo { max-width: 460px; }
-  .studio { grid-template-columns: 1fr; }
+  /* minmax(0, …) is not cosmetic: a plain 1fr has an `auto` minimum, so a child
+     with an intrinsic width (a <video> reports its native 1080px) drags the
+     column — and the panel with it — wider than the screen. */
+  .hero { grid-template-columns: minmax(0, 1fr); }
+  .demo { max-width: min(460px, 100%); }
+  .studio { grid-template-columns: minmax(0, 1fr); }
   .preview-panel { order: -1; }
-  .info-grid { grid-template-columns: 1fr; }
+  .info-grid { grid-template-columns: minmax(0, 1fr); }
   .transform-spec { margin-left: 0; text-align: left; }
 }
 

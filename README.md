@@ -35,6 +35,23 @@ Long or heavy clips could make the tab reload or die mid-stretch. The causes and
 | Full-page `filter: blur()` aurora layers, `backdrop-filter` panels and a `mix-blend-mode` overlay sat on top of the WASM heap — enough GPU memory on iOS/Android to trigger the browser's "reloaded because it used significant memory" kill | Background is a plain pre-blurred radial gradient (no filter), panels use a solid translucent fill, the scan overlay is plain alpha, and phones keep the background static |
 | The live preview `<video>` kept decoding/looping during a transcode | It is paused for the duration of a job |
 | FFmpeg emitted a progress event per frame and a log line per stderr write, each re-rendering React and hitting the console | Progress only fires when the rounded percent changes; logs are buffered and stay out of the console in production |
+| The whole export accumulated inside the WebAssembly heap while the encoder was still running — a three minute clip never finished on a phone | **Long clips are encoded in 15 second slices**, each one read out and deleted before the next starts, then joined with `-c copy` |
+
+### How long clips stay inside the memory budget
+
+```
+source ──► slice 0 (0-15s)  ──► Blob  ──┐
+       ──► slice 1 (15-30s) ──► Blob  ──┤   only one slice is ever in the
+       ──► slice 2 (30-45s) ──► Blob  ──┤   WASM heap at a time (~5 MB)
+       ──► …                             │
+                                          └──► concat (-c copy) ──► MP4
+```
+
+- The slices are mounted read-only with `WORKERFS` for the join, so the final file is the only thing the heap has to hold — and it is read straight back out in 8 MB blobs.
+- Each 8 MB read is wrapped in a `Blob` immediately, letting the browser spill it out of the JS heap.
+- Video is capped by rate control (`-maxrate 2.5M` at 720×1280, `6M` at 1080×1920) so an export can never balloon past its budget.
+- The clip length comes from the `<video>` element, and from `ffprobe` when the container hides it. The last slice has no `-t`, so a slightly wrong length can never truncate the clip.
+- Verified against the real core: a 65 s clip → 5 slices, largest slice 5.5 MB versus a 24.3 MB export, output duration exactly 65.000 s, 9:16, and a clean full decode.
 
 The page also warns before unloading while a job runs, has a React error boundary instead of a blank page, and shows a "still going" hint on long clips. If the browser does kill the tab mid-job, the next page load explains what happened (a `sessionStorage` marker survives the reload).
 

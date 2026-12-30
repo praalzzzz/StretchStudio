@@ -171,7 +171,7 @@ export default function App() {
       const { name, at } = JSON.parse(raw) as { name?: string; at?: number };
       if (typeof at === 'number' && Date.now() - at < 15 * 60 * 1000) {
         setNotice(
-          `Your last run${name ? ` on “${name}”` : ''} was cut off — the browser ran out of memory and reloaded the page. Try the 720×1280 size, or a shorter clip.`,
+          `Your last run${name ? ` on “${name}”` : ''} was cut off — the browser ran out of memory and reloaded the page. Long clips are now encoded in pieces, so try again; if it happens once more, pick 720×1280 or trim the clip.`,
         );
       }
     } catch {
@@ -265,7 +265,12 @@ export default function App() {
     }
 
     try {
-      const out = await stretchVideo(file, { keepAudio, height: quality }, setProgress, controller.signal);
+      const out = await stretchVideo(
+        file,
+        { keepAudio, height: quality, durationSeconds: Number.isFinite(source?.duration ?? 0) ? (source?.duration ?? 0) : 0 },
+        setProgress,
+        controller.signal,
+      );
       if (cancelledRef.current) return;
       const url = URL.createObjectURL(out.blob);
       const info = { url, filename: out.filename, size: out.blob.size, width: out.width, height: out.height };
@@ -328,7 +333,10 @@ export default function App() {
     ? aspectLabel(source.width, source.height)
     : '';
   const target = SIZES[quality];
-  const heavy = Boolean(file && (file.size > 350 * 1024 * 1024 || (source?.duration ?? 0) > 300));
+  const duration = source?.duration ?? 0;
+  const touch = typeof window !== 'undefined' && (window.matchMedia?.('(pointer: coarse)').matches ?? false);
+  const heavy = Boolean(file && (file.size > 350 * 1024 * 1024 || duration > 300 || (touch && duration > 120)));
+  const longClip = Boolean(file && duration > 60);
   const percent = Math.round(progress?.percent ?? 0);
 
   const stepState = result ? 3 : busy ? 2 : file ? 1 : 0;
@@ -495,9 +503,15 @@ export default function App() {
 
                 {heavy && !busy && (
                   <p className="hint">
-                    Big or long clip — 1080×1920 may run out of memory in a browser tab. Pick{' '}
+                    Big or long clip — it will be encoded in 15-second pieces so memory stays low, but
+                    it can still take a while. Pick{' '}
                     <button type="button" className="inline-link" onClick={() => setQuality(720)}>720×1280</button>{' '}
-                    if it stalls.
+                    for the lightest run.
+                  </p>
+                )}
+                {longClip && !heavy && !busy && (
+                  <p className="hint">
+                    Long clip: it is stretched in 15-second pieces and joined at the end, so keep this tab open.
                   </p>
                 )}
               </div>
@@ -529,7 +543,7 @@ export default function App() {
                   <span className="progress-knob" style={{ left: `${Math.max(percent, 2)}%` }} />
                 </div>
                 <div className="progress-foot">
-                  <span>{formatElapsed(elapsed)} in · engine runs on your CPU, keep the tab visible</span>
+                  <span>{formatElapsed(elapsed)} in · encoded on your CPU, keep this tab in the foreground</span>
                   <button type="button" className="text-btn" onClick={cancel}>Cancel</button>
                 </div>
                 {elapsed > 45 && (
