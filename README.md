@@ -53,6 +53,71 @@ source ──► slice 0 (0-15s)  ──► Blob  ──┐
 - The clip length comes from the `<video>` element, and from `ffprobe` when the container hides it. The last slice has no `-t`, so a slightly wrong length can never truncate the clip.
 - Verified against the real core: a 65 s clip → 5 slices, largest slice 5.5 MB versus a 24.3 MB export, output duration exactly 65.000 s, 9:16, and a clean full decode.
 
+### Phones use the hardware encoder instead
+
+Measuring the WebAssembly pipeline against the real core settled the question of
+why phones were dying: **a single 1080p piece costs about 330 MB of heap, and the
+number barely moves** whether the job is one 10 second slice, three 10 second
+slices, or one 24 second slice. `-threads 1`, `-lowres`, a 540×960 target, a
+cheaper scaler and 5 second slices each changed the peak by noise only. Slicing
+never reduced the peak — it only stopped *accumulation*, and one piece alone was
+already enough to get an iOS tab reclaimed.
+
+So handhelds take a different route entirely (`src/hardware.ts`):
+
+```
+<video> ──► canvas 9:16 ──► canvas.captureStream(30) ──┐
+                         └► WebAudio tap ──────────────┴─► MediaRecorder ──► MP4
+```
+
+- The browser decodes the source with hardware and records the canvas with its
+  own H.264 + AAC encoder, so nothing is held in a WebAssembly heap — memory is
+  a streaming pipeline of a few dozen megabytes for a clip of any length.
+- The recorder is asked for **H.264 + AAC at 48 kHz**, with the H.264 *level*
+  matched to the output size: 720×1280 is 3600 macroblocks, so Baseline **3.1**
+  (`avc1.42E01F`) is the smallest legal level, and 1080×1920 needs **4.0**
+  (`avc1.42E028`). Asking a 720×1280 canvas for Level 3.0 produces a stream that
+  is labelled with a level it cannot meet. If a browser only offers a level that
+  cannot carry the requested size, the run records the next size down instead of
+  falling back to WebAssembly.
+- The audio context is created at `sampleRate: 48000`, so the element's audio is
+  resampled *before* the AAC encoder sees it. Sources are often 44.1 kHz, which
+  TikTok re-processes.
+- The draw call is `drawImage(video, 0, 0, 720, 1280)`: X and Y scale
+  independently, so the stretch is identical to the CPU path's `scale=` filter.
+- It runs in **real time** — a one minute clip takes about a minute. That is the
+  trade for a job that cannot be killed for memory.
+- If playback with sound is blocked, the run continues without audio and the UI
+  says so, rather than pushing the phone back onto the path that crashes.
+- The output is verified before it is handed over (dimensions within 20 %, length
+  within 12 %). Anything off-spec, or any failure in the hardware path, quietly
+  falls back to the WebAssembly pipeline.
+- Desktop keeps the WebAssembly path, which is untouched and produces a
+  bit-exact, multi-slice export (`-ar 48000` is applied to every AAC track).
+
+### The export is checked, not assumed
+
+`src/mp4.ts` parses the finished file's boxes: the `stsd` sample entries give the
+codec fourccs and the `mp4a` entry gives the real sample rate and channel count.
+Both ends of the file are scanned, because `moov` sits at the front of a faststart
+or fragmented file and at the *end* of an ordinary one.
+
+Verified against files produced by the real core:
+
+| case | reported |
+| --- | --- |
+| 44.1 kHz source, no resample | H.264 · AAC 44.1 kHz → not upload-ready |
+| app's exact CPU argument list | H.264 · AAC 48 kHz, stereo, progressive → ready |
+| fragmented MP4 | `fragmented: true` |
+| video only | H.264 · no audio → ready |
+
+The result card prints the measured codecs and shows a green "TikTok-ready ·
+H.264 + AAC 48 kHz" badge, or an amber warning naming what is off.
+
+Both paths write a run note into `localStorage` as they go. If the tab is still
+killed, the next load reports the pipeline, the resolution and the exact
+percentage it reached instead of guessing.
+
 The page also warns before unloading while a job runs, has a React error boundary instead of a blank page, and shows a "still going" hint on long clips. If the browser does kill the tab mid-job, the next page load explains what happened (a `sessionStorage` marker survives the reload).
 
 ### Mobile / iOS layout

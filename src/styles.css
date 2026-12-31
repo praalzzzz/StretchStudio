@@ -1077,6 +1077,35 @@ img, video { max-width: 100%; }
 .result-head strong { font-size: 13.5px; }
 .result-head span:not(.check) { font-size: 11px; color: var(--muted); font-family: var(--mono); }
 
+.spec-badge {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  font-family: var(--mono);
+  border: 1px solid transparent;
+}
+.spec-badge::before {
+  content: '';
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.spec-badge.is-good {
+  color: var(--lime);
+  border-color: rgba(212, 255, 63, 0.34);
+  background: rgba(212, 255, 63, 0.08);
+}
+.spec-badge.is-warn {
+  color: #ffb457;
+  border-color: rgba(255, 180, 87, 0.36);
+  background: rgba(255, 180, 87, 0.09);
+}
+
 .check {
   display: grid;
   place-items: center;
