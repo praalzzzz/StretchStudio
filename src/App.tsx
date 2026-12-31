@@ -34,6 +34,8 @@ interface ResultInfo {
   width: number;
   height: number;
   mode: 'hardware' | 'cpu';
+  specLabel: string;
+  uploadReady: boolean;
 }
 
 function formatBytes(bytes: number): string {
@@ -295,6 +297,8 @@ export default function App() {
         width: out.width,
         height: out.height,
         mode: out.mode,
+        specLabel: out.specLabel ?? 'MP4',
+        uploadReady: out.uploadReady !== false,
       };
       resultRef.current = info;
       setResult(info);
@@ -303,6 +307,15 @@ export default function App() {
       if (out.audioDropped) {
         setNotice(
           'Saved without sound: the browser would not let this page tap the audio track. Run it again with the tab in the foreground, choose Mute to make that deliberate, or use a computer to keep the original audio.',
+        );
+      } else if (out.uploadReady === false && out.spec) {
+        const rate = out.spec.audioSampleRate;
+        setNotice(
+          `This export is ${out.specLabel} rather than H.264 + AAC 48 kHz, so TikTok may re-process it. ${
+            rate && Math.round(rate) !== 48000
+              ? `The browser recorded the audio at ${Math.round(rate)} Hz.`
+              : 'The browser chose a different codec.'
+          } Try again, or export on a computer for a guaranteed 48 kHz file.`,
         );
       }
       setJustFinished(true);
@@ -587,8 +600,10 @@ export default function App() {
                   <div>
                     <strong>Stretched to 9:16</strong>
                     <span>
-                      {result.width}×{result.height} MP4 · {formatBytes(result.size)} ·{' '}
-                      {result.mode === 'hardware' ? 'hardware encoder' : 'CPU encoder'}
+                      {result.width}×{result.height} MP4 · {result.specLabel} · {formatBytes(result.size)}
+                    </span>
+                    <span className={`spec-badge ${result.uploadReady ? 'is-good' : 'is-warn'}`}>
+                      {result.uploadReady ? 'TikTok-ready · H.264 + AAC 48 kHz' : 'Check the codecs before uploading'}
                     </span>
                   </div>
                 </div>

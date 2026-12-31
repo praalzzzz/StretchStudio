@@ -1,6 +1,7 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { toBlobURL } from '@ffmpeg/util';
-import { captureStretch, describeBlob, hardwareCaptureAvailable, isHandheld } from './hardware';
+import { canRecordAt, captureStretch, describeBlob, hardwareCaptureAvailable, isHandheld } from './hardware';
+import { describeSpec, inspectMp4, isUploadReady, type Mp4Spec } from './mp4';
 
 export type Stage = 'loading' | 'reading' | 'stretching' | 'packaging' | 'done';
 
@@ -19,6 +20,12 @@ export interface StretchResult {
   mode: 'hardware' | 'cpu';
   /** True when sound was asked for but the browser would not let us tap it. */
   audioDropped?: boolean;
+  /** Codecs and audio rate read back out of the finished file. */
+  spec?: Mp4Spec;
+  /** Human-readable summary, e.g. "H.264 · AAC 48 kHz". */
+  specLabel?: string;
+  /** False when the file is not the TikTok-friendly H.264 + AAC 48 kHz. */
+  uploadReady?: boolean;
 }
 
 /** A running note of the job, so a tab that gets killed can explain itself. */
@@ -401,7 +408,9 @@ function encodeArgs(
     '-pix_fmt', 'yuv420p',
     // keep the encoder's frame buffers small; these are the heaviest allocation
     '-x264-params', 'bframes=0:ref=2:rc-lookahead=0:sync-lookahead=0',
-    ...(keepAudio ? ['-c:a', 'aac', '-b:a', '160k', '-ac', '2'] : []),
+    // TikTok's pipeline is built for 48 kHz; resample here rather than letting
+    // the source's rate (44.1 kHz is common) reach the upload.
+    ...(keepAudio ? ['-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2'] : []),
     '-max_muxing_queue_size', '128',
     ...(faststart ? ['-movflags', '+faststart'] : []),
     output,
@@ -432,7 +441,7 @@ function concatArgs(listPath: string, keepAudio: boolean): string[] {
     '-safe', '0',
     '-i', listPath,
     '-map', '0:V:0',
-    ...(keepAudio ? ['-map', '0:a?', '-c:a', 'aac', '-b:a', '160k'] : ['-an']),
+    ...(keepAudio ? ['-map', '0:a?', '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2'] : ['-an']),
     '-c:v', 'copy',
     '-movflags', '+faststart',
     '-max_muxing_queue_size', '128',
@@ -640,23 +649,34 @@ export async function stretchVideo(
   const preferred: TargetHeight = options.height ?? 1080;
   const size = SIZES[preferred];
 
+  // H.264 levels cap how big a frame may be. If this browser only offers a
+  // level that cannot carry the requested size, record the next size down
+  // rather than handing the phone back to the encoder that crashes.
+  let hardwareSize = size;
+  if (!canRecordAt(size.height) && size.height > SIZES[720].height) hardwareSize = SIZES[720];
+
   // Phones get the hardware pipeline: the CPU encoder needs ~330 MB of
   // WebAssembly heap for a single 1080p piece (measured — slicing does not
   // change it), which is exactly what iOS kills a tab over.
-  if (hardwareCaptureAvailable() && isHandheld()) {
+  if (hardwareCaptureAvailable() && canRecordAt(hardwareSize.height) && isHandheld()) {
     try {
-      const note = { mode: 'hardware' as const, percent: 20, detail: 'Hardware encoder', size: label(size) };
+      const note = {
+        mode: 'hardware' as const,
+        percent: 20,
+        detail: 'Hardware encoder',
+        size: label(hardwareSize),
+      };
       noteProgress(note, true);
       onProgress({ stage: 'reading', percent: 18, detail: 'Handing this to your hardware encoder' });
 
       const capture = await captureStretch(
         file,
         {
-          width: size.width,
-          height: size.height,
+          width: hardwareSize.width,
+          height: hardwareSize.height,
           keepAudio: options.keepAudio,
           durationSeconds: options.durationSeconds,
-          bitrate: preferred === 1080 ? 6_000_000 : 3_500_000,
+          bitrate: hardwareSize.height >= 1920 ? 8_000_000 : 4_500_000,
         },
         (update) => {
           noteProgress({ ...note, percent: update.percent, detail: update.detail ?? note.detail });
@@ -666,12 +686,12 @@ export async function stretchVideo(
       );
 
       const meta = await describeBlob(capture.blob);
-      const width = meta.width || size.width;
-      const height = meta.height || size.height;
+      const width = meta.width || hardwareSize.width;
+      const height = meta.height || hardwareSize.height;
       const sourceDuration = options.durationSeconds ?? 0;
       const sizeOk =
-        Math.abs(width - size.width) <= size.width * 0.2 &&
-        Math.abs(height - size.height) <= size.height * 0.2;
+        Math.abs(width - hardwareSize.width) <= hardwareSize.width * 0.2 &&
+        Math.abs(height - hardwareSize.height) <= hardwareSize.height * 0.2;
       const lengthOk =
         !sourceDuration ||
         !meta.duration ||
@@ -681,6 +701,15 @@ export async function stretchVideo(
       const audioDropped = options.keepAudio && !capture.audio;
 
       if (sizeOk && lengthOk && capture.blob.size > 0) {
+        const spec = await inspectMp4(capture.blob);
+        // The boxes are the truth; the recorder's declared type and the audio
+        // context only fill gaps when a container is too unusual to parse.
+        if (!spec.video && /avc1/i.test(capture.mimeType)) spec.video = 'avc1';
+        if (!spec.audio && capture.audio) {
+          spec.audio = 'mp4a';
+          spec.audioSampleRate = capture.audioSampleRate;
+        }
+        if (capture.audio && !spec.audioSampleRate) spec.audioSampleRate = capture.audioSampleRate;
         noteProgress({ ...note, percent: 100, detail: 'Done' }, true);
         onProgress({ stage: 'done', percent: 100 });
         return {
@@ -690,6 +719,9 @@ export async function stretchVideo(
           height,
           mode: 'hardware',
           audioDropped,
+          spec,
+          specLabel: describeSpec(spec),
+          uploadReady: isUploadReady(spec, options.keepAudio && !audioDropped),
         };
       }
 
@@ -725,8 +757,16 @@ export async function stretchVideo(
         },
         signal,
       });
+      const spec = await inspectMp4(out.blob);
       noteProgress({ ...note, percent: 100, detail: 'Done' }, true);
-      return { ...out, filename: outputName(file.name), mode: 'cpu' };
+      return {
+        ...out,
+        filename: outputName(file.name),
+        mode: 'cpu',
+        spec,
+        specLabel: describeSpec(spec),
+        uploadReady: isUploadReady(spec, options.keepAudio),
+      };
     } catch (err) {
       if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) throw err;
       lastError = err;

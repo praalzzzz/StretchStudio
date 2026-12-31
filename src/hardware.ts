@@ -14,12 +14,23 @@ import type { ProgressUpdate } from './stretch';
  * minute. That is the trade worth making on a phone.
  */
 
-const MP4_TYPES = [
-  'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-  'video/mp4;codecs=avc1.42E01E',
-  'video/mp4;codecs=avc1',
-  'video/mp4',
-];
+/**
+ * H.264 levels bound how many macroblocks a frame may hold. 720×1280 and
+ * 1080×1920 are 3600 and 8160 macroblocks, so Level 3.1 and Level 4.0 are the
+ * smallest legal choices — asking for Level 3.0 on a 720×1280 canvas produces a
+ * stream labelled with a level it cannot meet, which players then have to
+ * nurse along. Baseline first for the widest decoder support, then Main, High.
+ */
+function mp4TypesFor(height: number): string[] {
+  const level = height >= 1920 ? '28' : '1F'; // 4.0 / 3.1
+  const profiles = [`42E0${level}`, `4D40${level}`, `6400${level}`];
+  return [
+    ...profiles.map((profile) => `video/mp4;codecs=avc1.${profile},mp4a.40.2`),
+    `video/mp4;codecs=avc1.42E0${level}`,
+    'video/mp4;codecs=avc1',
+    'video/mp4',
+  ];
+}
 
 export interface CaptureResult {
   blob: Blob;
@@ -27,6 +38,9 @@ export interface CaptureResult {
   height: number;
   duration: number;
   audio: boolean;
+  /** Sample rate the browser actually recorded the audio at. */
+  audioSampleRate: number;
+  mimeType: string;
 }
 
 export interface CaptureOptions {
@@ -37,11 +51,11 @@ export interface CaptureOptions {
   bitrate?: number;
 }
 
-function pickMime(): string | null {
+function pickMime(height = 1280): string | null {
   if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
     return null;
   }
-  for (const type of MP4_TYPES) {
+  for (const type of mp4TypesFor(height)) {
     try {
       if (MediaRecorder.isTypeSupported(type)) return type;
     } catch {
@@ -51,11 +65,22 @@ function pickMime(): string | null {
   return null;
 }
 
-/** True when this browser can record an MP4 from a canvas in hardware. */
+/** True when a legal MP4 recording configuration exists for this height. */
+export function canRecordAt(height: number): boolean {
+  return pickMime(height) !== null;
+}
+
+/**
+ * True when this browser has the pieces to record a canvas into an MP4.
+ *
+ * Deliberately codec-agnostic: which H.264 level is on offer depends on the
+ * target size, so that question belongs to `canRecordAt`.
+ */
 export function hardwareCaptureAvailable(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false;
   if (typeof document.createElement('canvas').captureStream !== 'function') return false;
-  return pickMime() !== null;
+  if (typeof MediaRecorder === 'undefined') return false;
+  return typeof MediaRecorder.isTypeSupported === 'function';
 }
 
 /** Phones are where the WebAssembly encoder runs out of room, so only they take this path. */
@@ -110,13 +135,14 @@ export async function captureStretch(
   onProgress: (p: ProgressUpdate) => void,
   signal?: AbortSignal,
 ): Promise<CaptureResult> {
-  const mimeType = pickMime();
+  const mimeType = pickMime(options.height);
   if (!mimeType) throw new Error('This browser cannot record an MP4.');
 
   const objectUrl = URL.createObjectURL(file);
   const video = document.createElement('video');
   const canvas = document.createElement('canvas');
   let audioContext: AudioContext | null = null;
+  let audioSampleRate = 0;
   let recorder: MediaRecorder | null = null;
   let stream: MediaStream | null = null;
   let frameHandle = 0;
@@ -195,8 +221,16 @@ export async function captureStretch(
         console.warn('[stretchstudio] No AudioContext here — recording without sound.');
       } else {
         try {
-          audioContext = new Ctor({ latencyHint: 'playback' });
+          // TikTok's pipeline is built around 48 kHz. Asking the context for it
+          // makes the browser resample the element's audio before the recorder
+          // ever sees it, so the AAC track comes out at 48 kHz.
+          try {
+            audioContext = new Ctor({ latencyHint: 'playback', sampleRate: 48_000 });
+          } catch {
+            audioContext = new Ctor({ latencyHint: 'playback' });
+          }
           await audioContext.resume();
+          audioSampleRate = audioContext.sampleRate;
           const element = audioContext.createMediaElementSource(video);
           const destination = audioContext.createMediaStreamDestination();
           // A silent monitoring path keeps iOS from pausing the element's clock
@@ -207,6 +241,14 @@ export async function captureStretch(
           element.connect(mute);
           mute.connect(audioContext.destination);
           const tracks = destination.stream.getAudioTracks();
+          for (const track of tracks) {
+            try {
+              const settings = track.getSettings?.();
+              if (settings?.sampleRate) audioSampleRate = settings.sampleRate;
+            } catch {
+              /* settings are advisory */
+            }
+          }
           if (tracks.length && audioContext.state !== 'suspended') {
             tracks.forEach((track) => stream?.addTrack(track));
             audioAttached = true;
@@ -251,7 +293,7 @@ export async function captureStretch(
     const chunks: Blob[] = [];
     recorder = new MediaRecorder(stream, {
       mimeType,
-      videoBitsPerSecond: options.bitrate ?? 4_000_000,
+      videoBitsPerSecond: options.bitrate ?? (options.height >= 1920 ? 8_000_000 : 4_500_000),
       ...(audioAttached ? { audioBitsPerSecond: 160_000 } : {}),
     });
     const finished = new Promise<Blob>((resolve, reject) => {
@@ -328,6 +370,8 @@ export async function captureStretch(
       height: canvas.height,
       duration,
       audio: audioAttached,
+      audioSampleRate: audioAttached ? audioSampleRate : 0,
+      mimeType: recorder.mimeType || mimeType,
     };
   } finally {
     teardown();
