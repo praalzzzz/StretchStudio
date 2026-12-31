@@ -1,5 +1,6 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { toBlobURL } from '@ffmpeg/util';
+import { captureStretch, describeBlob, hardwareCaptureAvailable, isHandheld } from './hardware';
 
 export type Stage = 'loading' | 'reading' | 'stretching' | 'packaging' | 'done';
 
@@ -14,6 +15,41 @@ export interface StretchResult {
   filename: string;
   width: number;
   height: number;
+  /** Which pipeline produced the file. */
+  mode: 'hardware' | 'cpu';
+  /** True when sound was asked for but the browser would not let us tap it. */
+  audioDropped?: boolean;
+}
+
+/** A running note of the job, so a tab that gets killed can explain itself. */
+export interface RunNote {
+  at: number;
+  mode: 'hardware' | 'cpu';
+  percent: number;
+  detail: string;
+  size: string;
+}
+
+const RUN_KEY = 'stretchstudio:last-run';
+
+export function readLastRun(): RunNote | null {
+  try {
+    const raw = localStorage.getItem(RUN_KEY);
+    if (!raw) return null;
+    const note = JSON.parse(raw) as RunNote;
+    if (!note || typeof note.at !== 'number' || Date.now() - note.at > 30 * 60 * 1000) return null;
+    return note;
+  } catch {
+    return null;
+  }
+}
+
+export function clearLastRun(): void {
+  try {
+    localStorage.removeItem(RUN_KEY);
+  } catch {
+    /* private mode */
+  }
 }
 
 export type TargetHeight = 1080 | 720;
@@ -57,6 +93,24 @@ let coreCache: { coreURL: string; wasmURL: string } | null = null;
 
 /** Set per job so engine progress events can be mapped onto the current slice. */
 let chunkProgress: ((fraction: number) => void) | null = null;
+
+let lastNoteAt = 0;
+
+/**
+ * Mirrors the latest progress into localStorage at most once a second. If the
+ * tab is killed mid-job the next page load can say exactly where it stopped
+ * instead of guessing.
+ */
+function noteProgress(note: Omit<RunNote, 'at'>, force = false): void {
+  const now = Date.now();
+  if (!force && now - lastNoteAt < 1000) return;
+  lastNoteAt = now;
+  try {
+    localStorage.setItem(RUN_KEY, JSON.stringify({ ...note, at: now }));
+  } catch {
+    /* private mode */
+  }
+}
 
 /**
  * Hosts with a 25 MiB per-file cap (Cloudflare Pages) cannot ship the 32 MB
@@ -584,22 +638,95 @@ export async function stretchVideo(
   signal?: AbortSignal,
 ): Promise<StretchResult> {
   const preferred: TargetHeight = options.height ?? 1080;
+  const size = SIZES[preferred];
+
+  // Phones get the hardware pipeline: the CPU encoder needs ~330 MB of
+  // WebAssembly heap for a single 1080p piece (measured — slicing does not
+  // change it), which is exactly what iOS kills a tab over.
+  if (hardwareCaptureAvailable() && isHandheld()) {
+    try {
+      const note = { mode: 'hardware' as const, percent: 20, detail: 'Hardware encoder', size: label(size) };
+      noteProgress(note, true);
+      onProgress({ stage: 'reading', percent: 18, detail: 'Handing this to your hardware encoder' });
+
+      const capture = await captureStretch(
+        file,
+        {
+          width: size.width,
+          height: size.height,
+          keepAudio: options.keepAudio,
+          durationSeconds: options.durationSeconds,
+          bitrate: preferred === 1080 ? 6_000_000 : 3_500_000,
+        },
+        (update) => {
+          noteProgress({ ...note, percent: update.percent, detail: update.detail ?? note.detail });
+          onProgress(update);
+        },
+        signal,
+      );
+
+      const meta = await describeBlob(capture.blob);
+      const width = meta.width || size.width;
+      const height = meta.height || size.height;
+      const sourceDuration = options.durationSeconds ?? 0;
+      const sizeOk =
+        Math.abs(width - size.width) <= size.width * 0.2 &&
+        Math.abs(height - size.height) <= size.height * 0.2;
+      const lengthOk =
+        !sourceDuration ||
+        !meta.duration ||
+        Math.abs(meta.duration - sourceDuration) <= Math.max(1.5, sourceDuration * 0.12);
+      // A silent export still beats sending the phone back to the encoder that
+      // was killing the tab, so missing audio is reported rather than retried.
+      const audioDropped = options.keepAudio && !capture.audio;
+
+      if (sizeOk && lengthOk && capture.blob.size > 0) {
+        noteProgress({ ...note, percent: 100, detail: 'Done' }, true);
+        onProgress({ stage: 'done', percent: 100 });
+        return {
+          blob: capture.blob,
+          filename: outputName(file.name),
+          width,
+          height,
+          mode: 'hardware',
+          audioDropped,
+        };
+      }
+
+      console.warn('[stretchstudio] Hardware capture came back off spec, using the CPU encoder.', {
+        width,
+        height,
+        duration: meta.duration,
+        audio: capture.audio,
+      });
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) throw err;
+      console.warn('[stretchstudio] Hardware capture was unavailable, using the CPU encoder:', err);
+    }
+  }
+
   // Only ever step *down* in resolution, and only once.
   const ladder: TargetHeight[] = preferred === 1080 ? [1080, 720] : [720];
   let lastError: unknown;
 
   for (let i = 0; i < ladder.length; i += 1) {
-    const size = SIZES[ladder[i]];
+    const attemptSize = SIZES[ladder[i]];
+    const note = { mode: 'cpu' as const, percent: 20, detail: 'Starting the CPU encoder', size: label(attemptSize) };
+    noteProgress(note, true);
     try {
       const out = await runAttempt({
         file,
         keepAudio: options.keepAudio,
-        size,
+        size: attemptSize,
         duration: options.durationSeconds ?? 0,
-        onProgress,
+        onProgress: (update) => {
+          noteProgress({ ...note, percent: update.percent, detail: update.detail ?? note.detail });
+          onProgress(update);
+        },
         signal,
       });
-      return { ...out, filename: outputName(file.name) };
+      noteProgress({ ...note, percent: 100, detail: 'Done' }, true);
+      return { ...out, filename: outputName(file.name), mode: 'cpu' };
     } catch (err) {
       if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) throw err;
       lastError = err;
@@ -618,6 +745,10 @@ export async function stretchVideo(
   }
 
   throw normaliseError(lastError);
+}
+
+function label(size: StretchSize): string {
+  return `${size.width}×${size.height}`;
 }
 
 function normaliseError(err: unknown): Error {

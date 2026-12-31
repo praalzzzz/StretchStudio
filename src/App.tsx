@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   cancelStretch,
+  clearLastRun,
+  readLastRun,
   SIZES,
   stretchVideo,
   type ProgressUpdate,
@@ -31,6 +33,7 @@ interface ResultInfo {
   size: number;
   width: number;
   height: number;
+  mode: 'hardware' | 'cpu';
 }
 
 function formatBytes(bytes: number): string {
@@ -170,9 +173,21 @@ export default function App() {
     try {
       const { name, at } = JSON.parse(raw) as { name?: string; at?: number };
       if (typeof at === 'number' && Date.now() - at < 15 * 60 * 1000) {
-        setNotice(
-          `Your last run${name ? ` on “${name}”` : ''} was cut off — the browser ran out of memory and reloaded the page. Long clips are now encoded in pieces, so try again; if it happens once more, pick 720×1280 or trim the clip.`,
-        );
+        const run = readLastRun();
+        const clip = name ? ` on “${name}”` : '';
+        if (run?.mode === 'hardware') {
+          setNotice(
+            `The tab reloaded while your last run${clip} was recording in the hardware encoder, at ${run.percent}% (${run.size}). Nothing was uploaded. Try again — and keep this tab in the foreground while it records.`,
+          );
+        } else if (run) {
+          setNotice(
+            `The tab reloaded while your last run${clip} was CPU-encoding at ${run.percent}% (${run.size}) — that is the memory-hungry path. Nothing was uploaded. Reloading means the browser reclaimed the tab, not that the file is bad.`,
+          );
+        } else {
+          setNotice(
+            `Your last run${clip} was cut off when the browser reloaded the page. Nothing was uploaded — try again, and keep this tab in the foreground.`,
+          );
+        }
       }
     } catch {
       /* ignore malformed marker */
@@ -273,10 +288,23 @@ export default function App() {
       );
       if (cancelledRef.current) return;
       const url = URL.createObjectURL(out.blob);
-      const info = { url, filename: out.filename, size: out.blob.size, width: out.width, height: out.height };
+      const info = {
+        url,
+        filename: out.filename,
+        size: out.blob.size,
+        width: out.width,
+        height: out.height,
+        mode: out.mode,
+      };
       resultRef.current = info;
       setResult(info);
       clearInflight();
+      clearLastRun();
+      if (out.audioDropped) {
+        setNotice(
+          'Saved without sound: the browser would not let this page tap the audio track. Run it again with the tab in the foreground, choose Mute to make that deliberate, or use a computer to keep the original audio.',
+        );
+      }
       setJustFinished(true);
       window.setTimeout(() => setJustFinished(false), 1200);
     } catch (err) {
@@ -503,15 +531,15 @@ export default function App() {
 
                 {heavy && !busy && (
                   <p className="hint">
-                    Big or long clip — it will be encoded in 15-second pieces so memory stays low, but
-                    it can still take a while. Pick{' '}
-                    <button type="button" className="inline-link" onClick={() => setQuality(720)}>720×1280</button>{' '}
-                    for the lightest run.
+                    Big or long clip. On a phone this records through your hardware encoder in real time,
+                    so it takes about as long as the clip plays — keep the tab in the foreground. On a
+                    computer it is encoded in 15-second pieces instead.
                   </p>
                 )}
                 {longClip && !heavy && !busy && (
                   <p className="hint">
-                    Long clip: it is stretched in 15-second pieces and joined at the end, so keep this tab open.
+                    Long clip: this runs in real time on a phone, or in 15-second pieces on a computer.
+                    Either way, keep this tab open.
                   </p>
                 )}
               </div>
@@ -543,7 +571,7 @@ export default function App() {
                   <span className="progress-knob" style={{ left: `${Math.max(percent, 2)}%` }} />
                 </div>
                 <div className="progress-foot">
-                  <span>{formatElapsed(elapsed)} in · encoded on your CPU, keep this tab in the foreground</span>
+                  <span>{formatElapsed(elapsed)} in · runs on your device, keep this tab in the foreground</span>
                   <button type="button" className="text-btn" onClick={cancel}>Cancel</button>
                 </div>
                 {elapsed > 45 && (
@@ -558,7 +586,10 @@ export default function App() {
                   <span className="check"><IconCheck size={14} /></span>
                   <div>
                     <strong>Stretched to 9:16</strong>
-                    <span>{result.width}×{result.height} MP4 · {formatBytes(result.size)}</span>
+                    <span>
+                      {result.width}×{result.height} MP4 · {formatBytes(result.size)} ·{' '}
+                      {result.mode === 'hardware' ? 'hardware encoder' : 'CPU encoder'}
+                    </span>
                   </div>
                 </div>
                 <a className="btn btn-primary btn-download" href={result.url} download={result.filename}>
